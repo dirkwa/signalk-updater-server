@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import {
   Alert,
   Badge,
@@ -852,9 +852,7 @@ function ChannelCard({
               <th className="d-none d-md-table-cell">Published</th>
               <th className="d-none d-md-table-cell">Digest</th>
               <th>Cache</th>
-              <th className="text-end" style={{ width: '10rem' }}>
-                Action
-              </th>
+              <th className="text-end">Action</th>
             </tr>
           </thead>
           <tbody>
@@ -894,18 +892,22 @@ function ChannelCard({
                         {stack.base && stack.prs.length > 0 ? ' · ' : null}
                         {stack.prs.length > 0 ? (
                           <>
-                            {'PRs '}
+                            {'PRs'}
+                            {/* A space between the links gives the list
+                                break points, so a long PR stack wraps
+                                instead of pushing Action off a narrow screen. */}
                             {stack.prs.map((p) => (
-                              <a
-                                key={p.number}
-                                href={p.href}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                title={p.label}
-                                className="me-1"
-                              >
-                                #{p.number}
-                              </a>
+                              <Fragment key={p.number}>
+                                {' '}
+                                <a
+                                  href={p.href}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  title={p.label}
+                                >
+                                  #{p.number}
+                                </a>
+                              </Fragment>
                             ))}
                           </>
                         ) : null}
@@ -938,7 +940,7 @@ function ChannelCard({
                       <Badge color="secondary">Remote</Badge>
                     )}
                   </td>
-                  <td className="text-end">
+                  <td className="text-end text-nowrap">
                     {isCurrent ? (
                       <CurrentRowAction
                         tag={t.name}
