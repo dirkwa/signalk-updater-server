@@ -422,6 +422,9 @@ describe('Versions', () => {
     const pr = screen.getByRole('link', { name: '#2588' });
     expect(pr).toHaveAttribute('href', 'https://github.com/SignalK/signalk-server/pull/2588');
     expect(screen.getByRole('link', { name: '#2524' })).toBeInTheDocument();
+    // Spaces between the links let a long PR stack wrap on a narrow
+    // screen instead of pushing the Pull button out of view.
+    expect(pr.parentElement?.textContent).toContain('PRs #2588 #2524');
     const base = screen.getByTitle('upstream base commit');
     expect(base).toHaveAttribute(
       'href',
