@@ -13,7 +13,7 @@ import { recordOutcome } from '../last-outcome.js';
 /** Our own image ref. Exported so the boot-time image prune in index.ts uses
  *  the same value and the two can't drift. */
 export const SELF_IMAGE = process.env.SELF_IMAGE ?? 'ghcr.io/dirkwa/signalk-updater-server';
-const SELF_QUADLET = 'signalk-updater-server.container';
+export const SELF_QUADLET = 'signalk-updater-server.container';
 const SELF_UNIT = 'signalk-updater-server.service';
 
 interface SelfState {

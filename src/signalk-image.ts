@@ -125,3 +125,30 @@ export async function resolveSignalkImage(): Promise<ResolvedSignalkImage> {
   }
   return { image: defaultImage, source: 'default', defaultImage };
 }
+
+/**
+ * Does this RepoTag's repo half match the prefix? Matches whether the local
+ * RepoTag carries the `ghcr.io/` registry host or not, and accepts the prefix
+ * in either form — so a fully-qualified prefix still matches the bare local
+ * tag podman sometimes stores, and vice-versa.
+ */
+export function repoMatches(repo: string, prefix: string): boolean {
+  const bare = prefix.replace(/^ghcr\.io\//, '');
+  return repo === prefix || repo === bare || repo === `ghcr.io/${bare}`;
+}
+
+/**
+ * The tag of `ref` when its repo is `repoPrefix`, else undefined. A digest
+ * suffix is ignored, and a ref without a tag counts as `:latest`, as the
+ * container runtime reads it. That includes a digest-only pin, which then
+ * keeps `:latest` protected: in doubt, an image stays.
+ */
+export function tagInRepo(ref: string | null | undefined, repoPrefix: string): string | undefined {
+  if (!ref) return undefined;
+  const named = ref.split('@')[0] ?? ref;
+  const lastSlash = named.lastIndexOf('/');
+  const colon = named.lastIndexOf(':');
+  const [repo, tag] =
+    colon > lastSlash ? [named.slice(0, colon), named.slice(colon + 1)] : [named, 'latest'];
+  return repoMatches(repo, repoPrefix) ? tag : undefined;
+}

@@ -25,19 +25,21 @@ interface ImageRow {
  * @param images   listImages() payload.
  * @param runningImageId the running container's resolved image id (or undefined to fail inspect).
  * @param removed  collector that records every getImage(ref).remove() call.
+ * @param startRef the ref the running container was created from (`Config.Image`).
  */
 function makeClient(
   images: ImageRow[],
   runningImageId: string | undefined,
   removed: string[],
   failRemoveFor: Set<string> = new Set(),
+  startRef?: string,
 ) {
   return {
     listImages: async () => images,
     getContainer: (_name: string) => ({
       inspect: async () => {
         if (runningImageId === undefined) throw new Error('no such container');
-        return { Image: runningImageId };
+        return { Image: runningImageId, Config: { Image: startRef } };
       },
     }),
     getImage: (ref: string) => ({
@@ -183,7 +185,7 @@ describe('pruneOldImagesFor', () => {
     expect(r).toEqual({ removed: [], kept: [], skipped: [] });
   });
 
-  it('protects :latest and :dirkwa by default, even with no opts and no running container', async () => {
+  it('protects :latest and :dirkwa when the running container cannot be inspected', async () => {
     const removed: string[] = [];
     const images: ImageRow[] = [
       { Id: 'sha256:L', RepoTags: [`${PREFIX}:latest`], Created: 500 },
@@ -197,7 +199,8 @@ describe('pruneOldImagesFor', () => {
     // Bare call — keep defaults to 1, protectTags defaults to {latest,dirkwa}.
     const r = await pruneOldImagesFor(PREFIX, 'signalk-updater-server');
 
-    // latest + dirkwa never removed; keep=1 retains the single old semver too.
+    // Without the start ref, latest + dirkwa may be what runs, so neither is
+    // removed; keep=1 retains the single old semver too.
     expect(r.removed).toEqual([]);
     expect(removed).toEqual([]);
     expect(r.kept).toEqual(expect.arrayContaining([`${PREFIX}:latest`, `${PREFIX}:dirkwa`]));
@@ -295,5 +298,196 @@ describe('pruneOldImagesFor', () => {
 
     expect(r.removed).toEqual([`${PREFIX}:0.6.20`]);
     expect(r.kept).toEqual(expect.arrayContaining([`${PREFIX}:0.6.25`]));
+  });
+
+  describe('rolling tags', () => {
+    it('removes a :latest left on an old image once the container runs another tag', async () => {
+      const removed: string[] = [];
+      const images: ImageRow[] = [
+        { Id: 'sha256:RUN', RepoTags: [`${PREFIX}:1.2.2`], Created: 500 },
+        { Id: 'sha256:PREV', RepoTags: [`${PREFIX}:1.2.1`], Created: 400 },
+        { Id: 'sha256:STALE', RepoTags: [`${PREFIX}:latest`], Created: 300 },
+      ];
+      mockResolveRuntime.mockResolvedValue({
+        client: makeClient(images, 'sha256:RUN', removed, new Set(), `${PREFIX}:1.2.2`),
+      });
+
+      const r = await pruneOldImagesFor(PREFIX, 'signalk-updater-server');
+
+      expect(r.removed).toEqual([`${PREFIX}:latest`]);
+      expect(r.kept).toEqual(expect.arrayContaining([`${PREFIX}:1.2.2`, `${PREFIX}:1.2.1`]));
+    });
+
+    it('keeps the rolling tag the container was started from, even after a pull moved it', async () => {
+      const removed: string[] = [];
+      const images: ImageRow[] = [
+        // :latest re-pulled onto a newer image the container does not run yet
+        { Id: 'sha256:PULLED', RepoTags: [`${PREFIX}:latest`], Created: 600 },
+        { Id: 'sha256:RUN', RepoTags: [`${PREFIX}:1.2.2`], Created: 500 },
+      ];
+      mockResolveRuntime.mockResolvedValue({
+        client: makeClient(images, 'sha256:RUN', removed, new Set(), `${PREFIX}:latest`),
+      });
+
+      const r = await pruneOldImagesFor(PREFIX, 'signalk-updater-server', { keep: 0 });
+
+      expect(removed).toEqual([]);
+      expect(r.kept).toEqual(expect.arrayContaining([`${PREFIX}:latest`, `${PREFIX}:1.2.2`]));
+    });
+
+    it('reads a start ref without a tag as :latest, and ignores a digest suffix', async () => {
+      const images: ImageRow[] = [
+        { Id: 'sha256:PULLED', RepoTags: [`${PREFIX}:latest`], Created: 600 },
+        { Id: 'sha256:RUN', RepoTags: [`${PREFIX}:1.2.2`], Created: 500 },
+        { Id: 'sha256:D', RepoTags: [`${PREFIX}:dirkwa`], Created: 400 },
+      ];
+      for (const startRef of [PREFIX, `${PREFIX}:latest@sha256:${'b'.repeat(64)}`]) {
+        const removed: string[] = [];
+        mockResolveRuntime.mockResolvedValue({
+          client: makeClient(images, 'sha256:RUN', removed, new Set(), startRef),
+        });
+        const r = await pruneOldImagesFor(PREFIX, 'signalk-updater-server', { keep: 0 });
+        expect(r.kept).toEqual(expect.arrayContaining([`${PREFIX}:latest`]));
+        expect(removed).toEqual([`${PREFIX}:dirkwa`]);
+      }
+    });
+
+    it('matches a start ref written without the registry host, and ignores an image id', async () => {
+      const images: ImageRow[] = [
+        { Id: 'sha256:RUN', RepoTags: [`${PREFIX}:latest`], Created: 500 },
+        { Id: 'sha256:D', RepoTags: [`${PREFIX}:dirkwa`], Created: 400 },
+      ];
+
+      const bare: string[] = [];
+      mockResolveRuntime.mockResolvedValue({
+        client: makeClient(
+          images,
+          'sha256:OTHER',
+          bare,
+          new Set(),
+          'dirkwa/signalk-updater-server:dirkwa',
+        ),
+      });
+      const fromBare = await pruneOldImagesFor(PREFIX, 'signalk-updater-server', { keep: 0 });
+      expect(fromBare.kept).toEqual([`${PREFIX}:dirkwa`]);
+
+      const byId: string[] = [];
+      mockResolveRuntime.mockResolvedValue({
+        client: makeClient(images, 'sha256:RUN', byId, new Set(), `sha256:${'c'.repeat(64)}`),
+      });
+      const fromId = await pruneOldImagesFor(PREFIX, 'signalk-updater-server', { keep: 0 });
+      // Started from an id, the container uses no rolling tag; its own image
+      // stays by id.
+      expect(byId).toEqual([`${PREFIX}:dirkwa`]);
+      expect(fromId.kept).toEqual([`${PREFIX}:latest`]);
+    });
+
+    it('treats rollingTags like :latest: removed when stale, kept when the start ref is unknown', async () => {
+      const images: ImageRow[] = [
+        { Id: 'sha256:RUN', RepoTags: [`${PREFIX}:dirkwa-new`], Created: 500 },
+        { Id: 'sha256:MASTER', RepoTags: [`${PREFIX}:master`], Created: 300 },
+      ];
+
+      const removed: string[] = [];
+      mockResolveRuntime.mockResolvedValue({
+        client: makeClient(images, 'sha256:RUN', removed, new Set(), `${PREFIX}:dirkwa-new`),
+      });
+      const stale = await pruneOldImagesFor(PREFIX, 'signalk-server', {
+        rollingTags: ['master'],
+      });
+      expect(stale.removed).toEqual([`${PREFIX}:master`]);
+
+      const kept: string[] = [];
+      mockResolveRuntime.mockResolvedValue({
+        client: makeClient(images, 'sha256:RUN', kept), // no Config.Image
+      });
+      const unknown = await pruneOldImagesFor(PREFIX, 'signalk-server', {
+        rollingTags: ['master'],
+      });
+      expect(kept).toEqual([]);
+      expect(unknown.kept).toEqual(expect.arrayContaining([`${PREFIX}:master`]));
+    });
+
+    it('keeps an explicitly protected tag even when it is a rolling tag nobody runs', async () => {
+      const removed: string[] = [];
+      const images: ImageRow[] = [
+        { Id: 'sha256:RUN', RepoTags: [`${PREFIX}:dirkwa-new`], Created: 500 },
+        { Id: 'sha256:OLD', RepoTags: [`${PREFIX}:dirkwa`], Created: 300 },
+      ];
+      mockResolveRuntime.mockResolvedValue({
+        client: makeClient(images, 'sha256:RUN', removed, new Set(), `${PREFIX}:dirkwa-new`),
+      });
+
+      // A switch away from :dirkwa passes it as the rollback target.
+      const r = await pruneOldImagesFor(PREFIX, 'signalk-server', { protectTags: ['dirkwa'] });
+
+      expect(removed).toEqual([]);
+      expect(r.kept).toEqual(expect.arrayContaining([`${PREFIX}:dirkwa`]));
+    });
+
+    it('keeps a protected id whose rolling tag a pull moved elsewhere', async () => {
+      const removed: string[] = [];
+      const images: ImageRow[] = [
+        // the new :latest the switch pulled, now running
+        { Id: 'sha256:NEW', RepoTags: [`${PREFIX}:latest`], Created: 600 },
+        // the replaced image, left with only its stale :dirkwa tag
+        { Id: 'sha256:REPLACED', RepoTags: [`${PREFIX}:dirkwa`], Created: 500 },
+        { Id: 'sha256:OLDER', RepoTags: [`${PREFIX}:dirkwa-older`], Created: 400 },
+      ];
+      mockResolveRuntime.mockResolvedValue({
+        client: makeClient(images, 'sha256:NEW', removed, new Set(), `${PREFIX}:latest`),
+      });
+
+      const r = await pruneOldImagesFor(PREFIX, 'signalk-server', {
+        protectTags: ['latest'],
+        protectIds: ['sha256:REPLACED'],
+      });
+
+      expect(removed).toEqual([`${PREFIX}:dirkwa-older`]);
+      expect(r.kept).toEqual(expect.arrayContaining([`${PREFIX}:dirkwa`]));
+    });
+
+    it('keeps every rolling tag when asked to, as for an unknown replaced image', async () => {
+      const removed: string[] = [];
+      const images: ImageRow[] = [
+        { Id: 'sha256:NEW', RepoTags: [`${PREFIX}:latest`], Created: 600 },
+        { Id: 'sha256:OLD', RepoTags: [`${PREFIX}:dirkwa`], Created: 500 },
+      ];
+      mockResolveRuntime.mockResolvedValue({
+        client: makeClient(images, 'sha256:NEW', removed, new Set(), `${PREFIX}:latest`),
+      });
+
+      const r = await pruneOldImagesFor(PREFIX, 'signalk-server', { keepAllRollingTags: true });
+
+      expect(removed).toEqual([]);
+      expect(r.kept).toEqual(expect.arrayContaining([`${PREFIX}:dirkwa`]));
+    });
+
+    it('removes the rolling tags of a repo the container no longer runs from', async () => {
+      const OLD_REPO = 'ghcr.io/signalk/signalk-server';
+      const removed: string[] = [];
+      const images: ImageRow[] = [
+        { Id: 'sha256:RUN', RepoTags: [`${PREFIX}:dirkwa-new`], Created: 500 },
+        { Id: 'sha256:OLDPREV', RepoTags: [`${OLD_REPO}:v2.34.0`], Created: 400 },
+        {
+          Id: 'sha256:OLDMASTER',
+          RepoTags: [`${OLD_REPO}:master`, `${OLD_REPO}:latest`],
+          Created: 300,
+        },
+      ];
+      mockResolveRuntime.mockResolvedValue({
+        client: makeClient(images, 'sha256:RUN', removed, new Set(), `${PREFIX}:dirkwa-new`),
+      });
+
+      const r = await pruneOldImagesFor(OLD_REPO, 'signalk-server', {
+        keep: 0,
+        protectTags: ['v2.34.0'],
+      });
+
+      expect(r.removed).toEqual(
+        expect.arrayContaining([`${OLD_REPO}:master`, `${OLD_REPO}:latest`]),
+      );
+      expect(r.kept).toEqual([`${OLD_REPO}:v2.34.0`]);
+    });
   });
 });

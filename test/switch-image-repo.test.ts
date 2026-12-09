@@ -72,8 +72,10 @@ vi.mock('../src/backup.js', () => ({
 vi.mock('../src/switch-progress-broker.js', () => ({ publishSwitchEvent: vi.fn() }));
 vi.mock('../src/drift-client.js', () => ({ refreshDoctorDrift: vi.fn() }));
 const mockPrune = vi.fn();
+const mockRunningImageId = vi.fn();
 vi.mock('../src/image-retention.js', () => ({
   pruneOldImagesFor: (repo: string, name: string, opts: unknown) => mockPrune(repo, name, opts),
+  runningImageId: (name: string) => mockRunningImageId(name),
 }));
 const mockInvalidateUpdates = vi.fn();
 vi.mock('../src/update-checker.js', () => ({ invalidate: () => mockInvalidateUpdates() }));
@@ -151,18 +153,103 @@ describe('performSwitch — image repo setting', () => {
       'signalk-server.container',
       expect.objectContaining({ tag: 'v2.24.0', image: `${FORK}:v2.24.0` }),
     );
-    // Prune targets the repo we switched TO; the previous (other-repo) tag
-    // can't be expressed as a protectTag of this repo and is simply left
-    // alone — the old repo's images are never touched.
-    expect(mockPrune).toHaveBeenCalledTimes(1);
+    // The first prune targets the repo we switched TO; the previous
+    // (other-repo) tag can't be expressed as a protectTag of this repo.
+    expect(mockPrune).toHaveBeenCalledTimes(2);
     const [repo, name, opts] = mockPrune.mock.calls[0] as [
       string,
       string,
-      { protectTags: string[] },
+      { protectTags: string[]; rollingTags: string[] },
     ];
     expect(repo).toBe(FORK);
     expect(name).toBe('signalk-server');
     expect(opts.protectTags).not.toContain('dirkwa-old');
+    expect(opts.rollingTags).toEqual(['master', 'beta']);
+    // The second reclaims the old repo with the same retention, keeping the
+    // image switched away from as the rollback target.
+    expect(mockPrune.mock.calls[1]).toEqual([
+      DIRKWA,
+      'signalk-server',
+      {
+        rollingTags: ['master', 'beta'],
+        protectTags: ['dirkwa-old'],
+        protectIds: [],
+        keepAllRollingTags: true,
+      },
+    ]);
+  });
+
+  it('protects a same-repo previous ref written without the registry host', async () => {
+    mockReadVersionSettings.mockResolvedValue({
+      showBeta: false,
+      showMaster: false,
+      imageRepo: null,
+    });
+    mockRewriteQuadletImage.mockResolvedValue({
+      previousImage: 'dirkwa/signalk-server:dirkwa',
+      snapshotPath: '/s',
+    });
+
+    await performSwitch({ tag: 'dirkwa-new' });
+
+    expect(mockPrune).toHaveBeenCalledTimes(1);
+    const [repo, , opts] = mockPrune.mock.calls[0] as [string, string, { protectTags: string[] }];
+    expect(repo).toBe(DIRKWA);
+    expect(opts.protectTags).toEqual(['dirkwa']);
+  });
+
+  it('leaves the old repo alone on a switch to a local image file', async () => {
+    mockRewriteQuadletImage.mockResolvedValue({
+      previousImage: `${DIRKWA}:dirkwa-old`,
+      snapshotPath: '/s',
+    });
+
+    const result = await performSwitch({
+      tag: '2.24.0',
+      image: `${FORK}:2.24.0`,
+      skipPull: true,
+      source: { kind: 'archive', name: 'sk.tar', mtimeMs: 1234 },
+    });
+
+    expect(result.ok).toBe(true);
+    expect(mockPrune).toHaveBeenCalledTimes(1);
+    expect(mockPrune.mock.calls[0]?.[0]).toBe(FORK);
+  });
+
+  it('leaves the old repo alone when its ref names no tag', async () => {
+    mockRewriteQuadletImage.mockResolvedValue({
+      previousImage: `${DIRKWA}@sha256:${'a'.repeat(64)}`,
+      snapshotPath: '/s',
+    });
+
+    await performSwitch({ tag: 'v2.24.0' });
+
+    expect(mockPrune).toHaveBeenCalledTimes(1);
+    expect(mockPrune.mock.calls[0]?.[0]).toBe(FORK);
+  });
+
+  it('protects the image it replaced by id, read before the pull', async () => {
+    mockRunningImageId.mockResolvedValueOnce('sha256:REPLACED');
+    mockRewriteQuadletImage.mockResolvedValue({
+      previousImage: `${DIRKWA}:dirkwa-old`,
+      snapshotPath: '/s',
+    });
+
+    await performSwitch({ tag: 'v2.24.0' });
+
+    expect(mockRunningImageId).toHaveBeenCalledWith('signalk-server');
+    expect(mockRunningImageId.mock.invocationCallOrder[0]).toBeLessThan(
+      mockPullImage.mock.invocationCallOrder[0] ?? 0,
+    );
+    for (const [, , opts] of mockPrune.mock.calls as [
+      string,
+      string,
+      { protectIds: string[]; keepAllRollingTags: boolean },
+    ][]) {
+      expect(opts.protectIds).toEqual(['sha256:REPLACED']);
+      expect(opts.keepAllRollingTags).toBe(false);
+    }
+    expect(mockPrune).toHaveBeenCalledTimes(2);
   });
 
   it('protects the previous tag when the switch stays inside one repo', async () => {
@@ -176,6 +263,7 @@ describe('performSwitch — image repo setting', () => {
     const [repo, , opts] = mockPrune.mock.calls[0] as [string, string, { protectTags: string[] }];
     expect(repo).toBe(FORK);
     expect(opts.protectTags).toContain('v2.23.1');
+    expect(mockPrune).toHaveBeenCalledTimes(1);
   });
 
   it('rollback honours the recorded full ref, not <current repo>:<tag>', async () => {
@@ -199,8 +287,18 @@ describe('performSwitch — image repo setting', () => {
       `${DIRKWA}:dirkwa-old`,
     );
     // The setting still says fork, but the ref we actually wrote wins for
-    // the prune too — nothing in the fork repo is touched by this rollback.
+    // the prune too. The fork repo keeps the image rolled back from.
     expect(mockPrune.mock.calls[0]?.[0]).toBe(DIRKWA);
+    expect(mockPrune.mock.calls[1]).toEqual([
+      FORK,
+      'signalk-server',
+      {
+        rollingTags: ['master', 'beta'],
+        protectTags: ['v2.24.0'],
+        protectIds: [],
+        keepAllRollingTags: true,
+      },
+    ]);
     expect(mockPullImage).not.toHaveBeenCalledWith(`${FORK}:dirkwa-old`);
     // Provenance for an internally supplied ref is looked up per ref, so an
     // archive-sourced ref rolled back to stays archive-sourced.

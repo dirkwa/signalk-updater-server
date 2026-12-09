@@ -19,11 +19,11 @@ import {
 import { publishSwitchEvent } from './switch-progress-broker.js';
 import { refreshDoctorDrift } from './drift-client.js';
 import { invalidate as invalidateUpdatesCache } from './update-checker.js';
-import { pruneOldImagesFor } from './image-retention.js';
+import { pruneOldImagesFor, runningImageId } from './image-retention.js';
 import { resolveSignalkHealthUrl } from './signalk-url-resolver.js';
 import { recordOutcome } from './last-outcome.js';
 import type { SwitchResult } from './types.js';
-import { repoOfRef, resolveSignalkImage } from './signalk-image.js';
+import { ghcrPath, repoOfRef, resolveSignalkImage, tagInRepo } from './signalk-image.js';
 import { recordImageSource, recordImageSourceForRef } from './image-source.js';
 
 const SIGNALK_QUADLET = 'signalk-server.container';
@@ -146,6 +146,10 @@ async function doSwitch(input: SwitchInput): Promise<SwitchResult> {
   } else {
     hooksRun.push('backup:failed');
   }
+
+  // The image running now is the rollback target the prune below keeps; read
+  // its id before the pull, which may move the tag it runs under.
+  const replacedImageId = await runningImageId('signalk-server');
 
   // 2. Pull — or, for an archive-loaded image, just confirm it's in the
   //    local store. No registry round-trip: that's the whole point of
@@ -503,8 +507,8 @@ async function doSwitch(input: SwitchInput): Promise<SwitchResult> {
   invalidateUpdatesCache();
 
   // 9. Reclaim superseded signalk-server images. The just-switched image, the
-  //    rolling tags, and the immediately-previous semver are protected; older
-  //    versions are removed. Awaited (not fire-and-forget) so the rmi runs
+  //    rolling tags in use, and the immediately-previous semver are protected;
+  //    older versions are removed. Awaited (not fire-and-forget) so the rmi runs
   //    INSIDE the withMutex('switch') lock wrapping this flow (CC-5) — a bare
   //    void could let removal continue after the lock released. `.catch` keeps
   //    it best-effort: a GC hiccup must never fail an otherwise-good switch.
@@ -512,17 +516,38 @@ async function doSwitch(input: SwitchInput): Promise<SwitchResult> {
   // skipped-version switch the just-replaced image is the real rollback target,
   // which is not necessarily the newest semver that the keep window would keep.
   // On a cross-repo switch (operator changed the repo in the Advanced tab)
-  // the previous ref carries a different prefix → previousTag is undefined,
-  // and the prune below only touches the NEW repo, so the old repo's images
-  // are left alone (the operator may switch back).
-  const previousTag = previousImage.startsWith(`${signalkImage}:`)
-    ? previousImage.slice(signalkImage.length + 1)
-    : undefined;
+  // the previous ref is in another repo → previousTag is undefined.
+  const previousTag = tagInRepo(previousImage, signalkImage);
   await pruneOldImagesFor(signalkImage, 'signalk-server', {
     // master + beta are channel heads (tagClassifier), not old semver images;
-    // latest + dirkwa are protected by default.
-    protectTags: ['master', 'beta', ...(previousTag ? [previousTag] : [])],
+    // latest + dirkwa are rolling by default.
+    rollingTags: ['master', 'beta'],
+    protectTags: previousTag ? [previousTag] : [],
+    protectIds: replacedImageId ? [replacedImageId] : [],
+    keepAllRollingTags: replacedImageId === undefined,
   }).catch(() => undefined);
+
+  // 9b. After a cross-repo switch, later prunes only look at the new repo, so
+  //     the old repo's images would stay for good. They get the same
+  //     retention as the new repo, with the image switched away from as the
+  //     rollback target. Left alone: a switch to a local image file, whose
+  //     operator may rely on images already in the store while offline, and
+  //     a digest-pinned previous ref, whose image no tag identifies.
+  const previousRepo = repoOfRef(previousImage);
+  if (
+    previousImage &&
+    !input.skipPull &&
+    !previousImage.includes('@') &&
+    ghcrPath(previousRepo) !== ghcrPath(signalkImage)
+  ) {
+    const previousRepoTag = tagInRepo(previousImage, previousRepo);
+    await pruneOldImagesFor(previousRepo, 'signalk-server', {
+      rollingTags: ['master', 'beta'],
+      protectTags: previousRepoTag ? [previousRepoTag] : [],
+      protectIds: replacedImageId ? [replacedImageId] : [],
+      keepAllRollingTags: replacedImageId === undefined,
+    }).catch(() => undefined);
+  }
 
   publishSwitchEvent({
     stage: 'complete',

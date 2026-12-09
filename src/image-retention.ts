@@ -1,6 +1,7 @@
 import type { FastifyBaseLogger } from 'fastify';
 import { resolveRuntime, safe } from './podman/client.js';
 import { isSemverTag, compareSemver } from './tagClassifier.js';
+import { repoMatches, tagInRepo } from './signalk-image.js';
 
 /**
  * Tagged-image retention for the three engine images.
@@ -18,7 +19,13 @@ import { isSemverTag, compareSemver } from './tagClassifier.js';
  *
  * Safety is built on protecting image IDs, not tag strings:
  *   - the running container's image is protected by ID,
- *   - the rolling tags (`:latest`, …) are protected by the ID they resolve to,
+ *   - explicit `protectTags` (a switch's rollback target) by the ID they resolve to,
+ *   - a rolling tag (`:latest`, `:dirkwa`, a channel head) only while it is the
+ *     tag the running container was started from. Once the container runs
+ *     another tag, a rolling tag left behind is just an old pull, and keeping
+ *     it would pin a superseded image for good. If the running container
+ *     cannot be inspected, every rolling tag stays protected, since one of
+ *     them may be what it runs,
  *   - the `keep` most-recent OTHER semver tags are kept for rollback.
  * A candidate tag that shares an ID with any protected entry (the common
  * `:0.6.27` == `:latest` case) is therefore never a removal candidate, so
@@ -35,17 +42,33 @@ interface ImageInfo {
   Created: number;
 }
 
-/** dockerode container inspect() — only the image-id field we read. */
+/** dockerode container inspect() — only the fields we read. */
 interface ContainerInspect {
   Image?: string;
+  /** `Image` is the ref the container was created from, e.g.
+   *  `ghcr.io/o/n:latest`; podman's compat API sets no `ImageName`. */
+  Config?: { Image?: string };
 }
 
 export interface RetentionOptions {
   /** How many OTHER semver tags to retain for rollback, newest-first. Default 1. */
   keep?: number;
-  /** Rolling tags never to remove (the ID they resolve to is protected). */
+  /** Tags never to remove, such as a switch's rollback target (the ID they
+   *  resolve to is protected). */
   protectTags?: string[];
+  /** Image ids never to remove: the image a switch replaced, which its pull
+   *  may have moved the old tag away from. */
+  protectIds?: string[];
+  /** Keep every rolling tag, as when the start ref is unknown. Set by a
+   *  switch that could not read the id of the image it replaced: a rolling
+   *  tag may then be the only thing still naming that image. */
+  keepAllRollingTags?: boolean;
+  /** Channel heads such as `:master` or `:beta`, kept on the same terms as
+   *  `:latest` and `:dirkwa`: only while the running container uses them. */
+  rollingTags?: string[];
 }
+
+const DEFAULT_ROLLING_TAGS = ['latest', 'dirkwa'];
 
 export interface RetentionResult {
   removed: string[];
@@ -68,19 +91,20 @@ interface TaggedImage {
 }
 
 /**
- * Does this RepoTag's repo half match the prefix? Matches whether the local
- * RepoTag carries the `ghcr.io/` registry host or not, and accepts the prefix
- * in either form — so a fully-qualified prefix still matches the bare local
- * tag podman sometimes stores, and vice-versa.
+ * The image id `container` runs, read before a switch: the pull that follows
+ * can move the tag that image ran under. Undefined when it cannot be read.
  */
-function repoMatches(repo: string, prefix: string): boolean {
-  const bare = prefix.replace(/^ghcr\.io\//, '');
-  return repo === prefix || repo === bare || repo === `ghcr.io/${bare}`;
+export async function runningImageId(container: string): Promise<string | undefined> {
+  const rt = await resolveRuntime();
+  if (!rt) return undefined;
+  const inspected = await safe(() => rt.client.getContainer(container).inspect());
+  return inspected.ok ? (inspected.value as unknown as ContainerInspect).Image : undefined;
 }
 
 /**
  * Remove old tagged images under `repoPrefix`, keeping the running image, the
- * rolling tags, and the `keep` most-recent semver versions.
+ * protected tags, the rolling tags in use, and the `keep` most-recent semver
+ * versions.
  *
  * @param repoPrefix       the image repo, fully-qualified — e.g.
  *                         'ghcr.io/dirkwa/signalk-updater-server'. Pass the
@@ -103,10 +127,8 @@ export async function pruneOldImagesFor(
     log?.warn({ keep }, 'image-retention: invalid keep, falling back to 1');
     keep = 1;
   }
-  // Always protect the common rolling tags, even on a bare call: a default
-  // invocation must never be able to remove :latest / :dirkwa. Callers add
-  // engine-specific rolling tags (e.g. :master, :beta) on top.
-  const protectTags = new Set<string>(['latest', 'dirkwa', ...(opts.protectTags ?? [])]);
+  const protectTags = new Set<string>(opts.protectTags ?? []);
+  const rollingTags = new Set<string>([...DEFAULT_ROLLING_TAGS, ...(opts.rollingTags ?? [])]);
 
   const rt = await resolveRuntime();
   if (!rt) return emptyResult();
@@ -135,11 +157,13 @@ export async function pruneOldImagesFor(
   const protectedIds = new Set<string>();
 
   // (a) the running container's image id. Only `.Image` (the resolved sha256
-  //     id) can match TaggedImage.id; `.ImageName` is a ref string and would
-  //     never match, so it's not a usable fallback. If inspect fails or .Image
-  //     is absent, we degrade gracefully — the running image is also covered by
-  //     a rolling tag (protected above) or the keep window, so cleanup still
-  //     runs rather than disabling itself on a transient inspect glitch.
+  //     id) can match TaggedImage.id. If inspect fails or the ref it was
+  //     started from is absent, we degrade gracefully: every rolling tag is
+  //     then protected, since one of them may be what the container runs, and
+  //     the keep window still applies, so cleanup runs rather than disabling
+  //     itself on a transient inspect glitch.
+  let startRefKnown = false;
+  let runningTag: string | undefined;
   const inspected = await safe(() => rt.client.getContainer(runningContainer).inspect());
   if (inspected.ok) {
     // NOTE: this id is used ONLY as a protect-set membership key — never parsed
@@ -147,11 +171,22 @@ export async function pruneOldImagesFor(
     // the id here does not reintroduce the inspect().Image version anti-pattern.
     const info = inspected.value as unknown as ContainerInspect;
     if (info.Image) protectedIds.add(info.Image);
+    // The tag the container was started from is what its Quadlet starts next,
+    // even after a pull moved it off the running id. Only its tag is read.
+    const startRef = info.Config?.Image;
+    if (startRef) {
+      startRefKnown = true;
+      runningTag = tagInRepo(startRef, repoPrefix);
+    }
   }
 
-  // (b) the ids that rolling tags resolve to.
+  // (b) the ids of explicitly protected tags and ids, and of rolling tags in use.
+  for (const id of opts.protectIds ?? []) protectedIds.add(id);
   for (const t of tagged) {
-    if (protectTags.has(t.tag)) protectedIds.add(t.id);
+    const rollingInUse =
+      rollingTags.has(t.tag) &&
+      (opts.keepAllRollingTags === true || !startRefKnown || t.tag === runningTag);
+    if (protectTags.has(t.tag) || rollingInUse) protectedIds.add(t.id);
   }
 
   // (c) the `keep` most-recent semver versions for rollback, newest-first —

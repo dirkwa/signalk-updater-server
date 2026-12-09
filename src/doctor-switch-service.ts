@@ -16,7 +16,8 @@ import {
   trialRun,
 } from './container-ops.js';
 import { invalidate as invalidateUpdatesCache } from './update-checker.js';
-import { pruneOldImagesFor } from './image-retention.js';
+import { pruneOldImagesFor, runningImageId } from './image-retention.js';
+import { tagInRepo } from './signalk-image.js';
 import { resolveDoctorHealthUrl } from './signalk-url-resolver.js';
 import { publishSwitchEvent } from './switch-progress-broker.js';
 import { recordOutcome } from './last-outcome.js';
@@ -106,6 +107,10 @@ async function doDoctorSwitch(input: DoctorSwitchInput): Promise<SwitchResult> {
   let snapshotPath: string;
 
   // 1. Pull
+  // The image running now is the rollback target the prune below keeps; read
+  // its id before the pull, which may move the tag it runs under.
+  const replacedImageId = await runningImageId('signalk-doctor-server');
+
   emit({ stage: 'pulling', to: input.tag, message: `Pulling ${newImage}…` });
   const pull = await pullImage(newImage);
   if (!pull.ok) {
@@ -362,16 +367,17 @@ async function doDoctorSwitch(input: DoctorSwitchInput): Promise<SwitchResult> {
   // switch. Fire-and-forget; the refresh happens in the background.
   invalidateUpdatesCache();
 
-  // 8. Reclaim superseded doctor images (running + :latest + previous semver
-  //    protected; :latest is a default-protected rolling tag). Awaited inside
-  //    the withMutex('doctor-switch') lock (CC-5); `.catch` keeps it best-effort.
-  //    Protect the just-replaced tag explicitly — on a downgrade/skip it's the
-  //    real rollback target, not necessarily the newest semver the keep keeps.
-  const previousTag = previousImage.startsWith(`${DOCTOR_IMAGE}:`)
-    ? previousImage.slice(DOCTOR_IMAGE.length + 1)
-    : undefined;
+  // 8. Reclaim superseded doctor images (running + :latest while in use +
+  //    previous semver protected). Awaited inside the withMutex('doctor-switch')
+  //    lock (CC-5); `.catch` keeps it best-effort. Protect the just-replaced tag
+  //    explicitly — on a downgrade/skip it's the real rollback target, not
+  //    necessarily the newest semver the keep keeps, and it may be a rolling
+  //    tag such as :latest that nothing else keeps once it is stale.
+  const previousTag = tagInRepo(previousImage, DOCTOR_IMAGE);
   await pruneOldImagesFor(DOCTOR_IMAGE, 'signalk-doctor-server', {
     protectTags: previousTag ? [previousTag] : [],
+    protectIds: replacedImageId ? [replacedImageId] : [],
+    keepAllRollingTags: replacedImageId === undefined,
   }).catch(() => undefined);
 
   emit({
