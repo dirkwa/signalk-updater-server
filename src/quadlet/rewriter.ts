@@ -103,11 +103,12 @@ export async function newestSnapshotImageRef(quadletName: string): Promise<strin
     if (!newest || mtimeMs > newest.mtimeMs) newest = { path, mtimeMs };
   }
   if (!newest) return null;
-  const line = (await readFile(newest.path, 'utf8'))
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .find((l) => l.startsWith('Image='));
-  return line ? line.slice('Image='.length).trim() || null : null;
+  // Read the way rewriteImageLine matches the line, spaces around `=` included.
+  for (const line of (await readFile(newest.path, 'utf8')).split(/\r?\n/)) {
+    const m = line.trim().match(/^Image\s*=\s*(.*)$/i);
+    if (m) return m[1]?.trim() || null;
+  }
+  return null;
 }
 
 /**

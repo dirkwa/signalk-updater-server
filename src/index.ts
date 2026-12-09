@@ -1,6 +1,6 @@
 import { setDefaultAutoSelectFamilyAttemptTimeout } from 'node:net';
 import { createServer } from './server.js';
-import { pruneOldImagesFor } from './image-retention.js';
+import { localImageId, pruneOldImagesFor } from './image-retention.js';
 import { tagInRepo } from './signalk-image.js';
 import { withMutex } from './mutex.js';
 import { SELF_IMAGE, SELF_QUADLET } from './routes/self.js';
@@ -53,13 +53,20 @@ async function main(): Promise<void> {
   //
   // The image the last self-update replaced is the rollback target: a
   // recovery that restores the newest Quadlet snapshot starts it again. It
-  // may carry only a rolling tag such as :latest, which nothing else keeps.
+  // may carry only a rolling tag such as :latest, which nothing else keeps,
+  // or be pinned by digest, so it is protected by the id its ref resolves to.
   void withMutex('self-update', async () => {
-    const previousTag = tagInRepo(await newestSnapshotImageRef(SELF_QUADLET), SELF_IMAGE);
+    const previousRef = await newestSnapshotImageRef(SELF_QUADLET);
+    const previousId = previousRef ? await localImageId(previousRef) : undefined;
+    const previousTag = previousRef?.includes('@') ? undefined : tagInRepo(previousRef, SELF_IMAGE);
     return pruneOldImagesFor(
       SELF_IMAGE,
       'signalk-updater-server',
-      { rollingTags: ['beta'], protectTags: previousTag ? [previousTag] : [] },
+      {
+        rollingTags: ['beta'],
+        protectTags: previousTag ? [previousTag] : [],
+        protectIds: previousId ? [previousId] : [],
+      },
       app.log,
     );
   }).catch((err: unknown) => {

@@ -102,6 +102,20 @@ export async function runningImageId(container: string): Promise<string | undefi
 }
 
 /**
+ * The id of the local image `ref` names, or undefined when the store has no
+ * such image. Throws on any other failure, so a caller protecting that image
+ * does not go ahead without it.
+ */
+export async function localImageId(ref: string): Promise<string | undefined> {
+  const rt = await resolveRuntime();
+  if (!rt) throw new Error('no container runtime');
+  const inspected = await safe(() => rt.client.getImage(ref).inspect());
+  if (inspected.ok) return (inspected.value as { Id?: string }).Id;
+  if (inspected.error.kind === 'not-found') return undefined;
+  throw new Error(inspected.error.userMessage);
+}
+
+/**
  * Remove old tagged images under `repoPrefix`, keeping the running image, the
  * protected tags, the rolling tags in use, and the `keep` most-recent semver
  * versions.

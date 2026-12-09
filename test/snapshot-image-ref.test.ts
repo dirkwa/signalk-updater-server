@@ -53,6 +53,18 @@ describe('newestSnapshotImageRef', () => {
     }
   });
 
+  it('reads an Image line written with spaces around =', async () => {
+    const path = join(dataDir, 'snapshots', `f-${QUADLET}`);
+    await writeFile(path, '[Container]\n  Image = ghcr.io/dirkwa/signalk-updater-server:1.2.1\n');
+    try {
+      expect(await newestSnapshotImageRef(QUADLET)).toBe(
+        'ghcr.io/dirkwa/signalk-updater-server:1.2.1',
+      );
+    } finally {
+      await rm(path, { force: true });
+    }
+  });
+
   it('is null when the newest snapshot has no Image= line', async () => {
     await snapshot(`d-${QUADLET}`, null, 1);
     expect(await newestSnapshotImageRef(QUADLET)).toBeNull();

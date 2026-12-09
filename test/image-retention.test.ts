@@ -10,7 +10,7 @@ vi.mock('../src/podman/client.js', () => ({
   safe: (fn: () => Promise<unknown>) => mockSafe(fn),
 }));
 
-import { pruneOldImagesFor } from '../src/image-retention.js';
+import { localImageId, pruneOldImagesFor } from '../src/image-retention.js';
 
 const PREFIX = 'ghcr.io/dirkwa/signalk-updater-server';
 
@@ -488,6 +488,37 @@ describe('pruneOldImagesFor', () => {
         expect.arrayContaining([`${OLD_REPO}:master`, `${OLD_REPO}:latest`]),
       );
       expect(r.kept).toEqual([`${OLD_REPO}:v2.34.0`]);
+    });
+  });
+
+  describe('localImageId', () => {
+    function imageClient(inspect: () => Promise<unknown>) {
+      return { getImage: (_ref: string) => ({ inspect }) };
+    }
+
+    it('returns the id of the image a ref names', async () => {
+      mockResolveRuntime.mockResolvedValue({
+        client: imageClient(async () => ({ Id: 'sha256:PINNED' })),
+      });
+      expect(await localImageId(`${PREFIX}@sha256:${'d'.repeat(64)}`)).toBe('sha256:PINNED');
+    });
+
+    it('returns undefined when the store has no such image', async () => {
+      mockResolveRuntime.mockResolvedValue({ client: imageClient(async () => ({})) });
+      mockSafe.mockResolvedValueOnce({
+        ok: false,
+        error: { kind: 'not-found', userMessage: 'no such image', raw: '' },
+      });
+      expect(await localImageId(`${PREFIX}:1.2.1`)).toBeUndefined();
+    });
+
+    it('throws on any other failure, so the caller does not prune without it', async () => {
+      mockResolveRuntime.mockResolvedValue({ client: imageClient(async () => ({})) });
+      mockSafe.mockResolvedValueOnce({
+        ok: false,
+        error: { kind: 'unknown', userMessage: 'socket hung up', raw: '' },
+      });
+      await expect(localImageId(`${PREFIX}:1.2.1`)).rejects.toThrow('socket hung up');
     });
   });
 });
