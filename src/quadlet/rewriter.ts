@@ -71,6 +71,46 @@ export async function pruneSnapshots(quadletName: string, keep = 10): Promise<vo
   }
 }
 
+function isMissing(err: unknown): boolean {
+  return (err as { code?: unknown } | null)?.code === 'ENOENT';
+}
+
+/**
+ * The `Image=` ref of the newest snapshot of `quadletName`, as written: the
+ * image a recovery that restores that snapshot would start. Null when there
+ * is no snapshot, or it has no `Image=` line. Any other failure to read them
+ * throws, so a caller protecting that image does not go ahead without it.
+ */
+export async function newestSnapshotImageRef(quadletName: string): Promise<string | null> {
+  let names: string[];
+  try {
+    names = (await readdir(SNAPSHOT_DIR)).filter((n) => n.endsWith(`-${quadletName}`));
+  } catch (err) {
+    if (isMissing(err)) return null;
+    throw err;
+  }
+  let newest: { path: string; mtimeMs: number } | undefined;
+  for (const name of names) {
+    const path = join(SNAPSHOT_DIR, name);
+    let mtimeMs: number;
+    try {
+      mtimeMs = (await stat(path)).mtimeMs;
+    } catch (err) {
+      // Pruned by a concurrent snapshot write since the listing.
+      if (isMissing(err)) continue;
+      throw err;
+    }
+    if (!newest || mtimeMs > newest.mtimeMs) newest = { path, mtimeMs };
+  }
+  if (!newest) return null;
+  // Read the way rewriteImageLine matches the line, spaces around `=` included.
+  for (const line of (await readFile(newest.path, 'utf8')).split(/\r?\n/)) {
+    const m = line.trim().match(/^Image\s*=\s*(.*)$/i);
+    if (m) return m[1]?.trim() || null;
+  }
+  return null;
+}
+
 /**
  * Rewrite the first `Image=` line in a Quadlet file to `newImage` — the
  * WHOLE ref (registry/repo:tag), not just the tag, so a repository change

@@ -1,8 +1,10 @@
 import { setDefaultAutoSelectFamilyAttemptTimeout } from 'node:net';
 import { createServer } from './server.js';
-import { pruneOldImagesFor } from './image-retention.js';
+import { localImageId, pruneOldImagesFor } from './image-retention.js';
+import { tagInRepo } from './signalk-image.js';
 import { withMutex } from './mutex.js';
-import { SELF_IMAGE } from './routes/self.js';
+import { SELF_IMAGE, SELF_QUADLET } from './routes/self.js';
+import { newestSnapshotImageRef } from './quadlet/rewriter.js';
 
 // Happy-Eyeballs (RFC 8305) attempt timeout for ALL outbound connections,
 // including global fetch() — which is how src/ghcr.ts talks to ghcr.io.
@@ -48,10 +50,30 @@ async function main(): Promise<void> {
   // a self-update. If another flow (switch / hardware-apply) holds the lock at
   // boot, withMutex throws MutexBusyError; swallow it and let the next boot try.
   // Fire-and-forget — never block startup on GC.
-  void withMutex('self-update', () =>
-    pruneOldImagesFor(SELF_IMAGE, 'signalk-updater-server', { protectTags: ['beta'] }, app.log),
-  ).catch((err: unknown) => {
-    app.log.debug({ err }, 'boot image-retention skipped (lock busy or unavailable)');
+  //
+  // The image the last self-update replaced is the rollback target: a
+  // recovery that restores the newest Quadlet snapshot starts it again. It
+  // may carry only a rolling tag such as :latest, which nothing else keeps,
+  // or be pinned by digest, so it is protected by the id its ref resolves to.
+  void withMutex('self-update', async () => {
+    const previousRef = await newestSnapshotImageRef(SELF_QUADLET);
+    const previousId = previousRef ? await localImageId(previousRef) : undefined;
+    const previousTag = previousRef?.includes('@') ? undefined : tagInRepo(previousRef, SELF_IMAGE);
+    return pruneOldImagesFor(
+      SELF_IMAGE,
+      'signalk-updater-server',
+      {
+        rollingTags: ['beta'],
+        protectTags: previousTag ? [previousTag] : [],
+        protectIds: previousId ? [previousId] : [],
+      },
+      app.log,
+    );
+  }).catch((err: unknown) => {
+    app.log.debug(
+      { err },
+      'boot image-retention skipped (lock busy, or the rollback image could not be read)',
+    );
   });
 }
 

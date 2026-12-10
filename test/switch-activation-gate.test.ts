@@ -72,7 +72,10 @@ vi.mock('../src/backup.js', () => ({
 
 vi.mock('../src/switch-progress-broker.js', () => ({ publishSwitchEvent: vi.fn() }));
 vi.mock('../src/drift-client.js', () => ({ refreshDoctorDrift: vi.fn() }));
-vi.mock('../src/image-retention.js', () => ({ pruneOldImagesFor: vi.fn() }));
+vi.mock('../src/image-retention.js', () => ({
+  pruneOldImagesFor: vi.fn(),
+  runningImageId: vi.fn(),
+}));
 vi.mock('../src/update-checker.js', () => ({ invalidate: vi.fn() }));
 vi.mock('../src/last-outcome.js', () => ({ recordOutcome: vi.fn() }));
 vi.mock('../src/signalk-url-resolver.js', () => ({
