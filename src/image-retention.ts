@@ -110,7 +110,12 @@ export async function localImageId(ref: string): Promise<string | undefined> {
   const rt = await resolveRuntime();
   if (!rt) throw new Error('no container runtime');
   const inspected = await safe(() => rt.client.getImage(ref).inspect());
-  if (inspected.ok) return (inspected.value as { Id?: string }).Id;
+  if (inspected.ok) {
+    const id = (inspected.value as { Id?: unknown }).Id;
+    // An image that exists but reports no id cannot be protected by it.
+    if (typeof id !== 'string' || id === '') throw new Error(`image ${ref} reported no id`);
+    return id;
+  }
   if (inspected.error.kind === 'not-found') return undefined;
   throw new Error(inspected.error.userMessage);
 }

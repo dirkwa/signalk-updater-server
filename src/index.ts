@@ -70,7 +70,10 @@ async function main(): Promise<void> {
       app.log,
     );
   }).catch((err: unknown) => {
-    app.log.debug({ err }, 'boot image-retention skipped (lock busy or unavailable)');
+    app.log.debug(
+      { err },
+      'boot image-retention skipped (lock busy, or the rollback image could not be read)',
+    );
   });
 }
 

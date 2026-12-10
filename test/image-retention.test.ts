@@ -520,5 +520,14 @@ describe('pruneOldImagesFor', () => {
       });
       await expect(localImageId(`${PREFIX}:1.2.1`)).rejects.toThrow('socket hung up');
     });
+
+    it('throws when the image exists but reports no id', async () => {
+      for (const inspect of [{}, { Id: '' }]) {
+        mockResolveRuntime.mockResolvedValue({ client: imageClient(async () => inspect) });
+        await expect(localImageId(`${PREFIX}@sha256:${'d'.repeat(64)}`)).rejects.toThrow(
+          'reported no id',
+        );
+      }
+    });
   });
 });
